@@ -28,6 +28,7 @@ func (c *Client) CloneContainer(ctx context.Context, d *CloneRequestBody) tasks.
 	op := retry.NewTaskOperation("container clone",
 		retry.WithBaseDelay(10*time.Second),
 		retry.WithRetryIf(retry.IsTransientAPIError),
+		retry.WithRetryTaskIf(retry.IsTransientTaskError),
 		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
 	)
 
@@ -57,6 +58,7 @@ func (c *Client) CloneContainerAsync(ctx context.Context, d *CloneRequestBody) (
 func (c *Client) CreateContainer(ctx context.Context, d *CreateRequestBody) tasks.TaskResult {
 	op := retry.NewTaskOperation("container create",
 		retry.WithRetryIf(retry.IsTransientAPIError),
+		retry.WithRetryTaskIf(retry.IsTransientTaskError),
 		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
 	)
 

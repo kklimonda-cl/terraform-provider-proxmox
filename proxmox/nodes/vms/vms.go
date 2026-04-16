@@ -36,6 +36,7 @@ func (c *Client) CloneVM(ctx context.Context, retries int, d *CloneRequestBody) 
 		retry.WithAttempts(uint(retries)),
 		retry.WithBaseDelay(10*time.Second),
 		retry.WithRetryIf(retry.IsTransientAPIError),
+		retry.WithRetryTaskIf(retry.IsTransientTaskError),
 		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
 	)
 
@@ -80,6 +81,7 @@ func (c *Client) ConvertToTemplate(ctx context.Context) tasks.TaskResult {
 func (c *Client) CreateVM(ctx context.Context, d *CreateRequestBody) tasks.TaskResult {
 	op := retry.NewTaskOperation("VM create",
 		retry.WithRetryIf(retry.IsTransientAPIError),
+		retry.WithRetryTaskIf(retry.IsTransientTaskError),
 		retry.WithAlreadyDoneCheck(retry.ErrorContains("already exists")),
 	)
 

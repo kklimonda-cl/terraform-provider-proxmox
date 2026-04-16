@@ -14,6 +14,8 @@ import (
 	"github.com/bpg/terraform-provider-proxmox/proxmox/api"
 )
 
+const testUPID = "UPID:test:1234"
+
 func TestIsTransientAPIError(t *testing.T) {
 	t.Parallel()
 
@@ -43,6 +45,37 @@ func TestIsTransientAPIError(t *testing.T) {
 	}
 }
 
+func TestIsTransientTaskError(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"nil", nil, false},
+		{
+			"CFS lock timeout from task log",
+			fmt.Errorf(
+				`task "UPID:node1:001C4C6:000D7446:69DE44B7:qmclone:1000:root@pam:" failed to complete with exit code: ` +
+					`clone failed: cfs-lock 'storage-ceph' error: got lock request timeout`),
+			true,
+		},
+		{"bare got lock request timeout", fmt.Errorf("got lock request timeout"), true},
+		{"wrapped got lock request timeout", fmt.Errorf("error: %w", fmt.Errorf("got lock request timeout")), true},
+		{"generic task error", fmt.Errorf("task failed: disk full"), false},
+		{"HTTP got timeout (different error)", fmt.Errorf("got timeout"), false},
+		{"generic error", errors.New("something else"), false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			assert.Equal(t, tt.want, IsTransientTaskError(tt.err))
+		})
+	}
+}
+
 func TestErrorContains(t *testing.T) {
 	t.Parallel()
 
@@ -65,14 +98,14 @@ func TestDoTask_Success(t *testing.T) {
 	err := op.DoTask(t.Context(),
 		func() (*string, error) {
 			dispatched++
-			id := "UPID:test:1234"
+			id := testUPID
 
 			return &id, nil
 		},
 		func(_ context.Context, taskID string) error {
 			waited++
 
-			assert.Equal(t, "UPID:test:1234", taskID)
+			assert.Equal(t, testUPID, taskID)
 
 			return nil
 		},
@@ -100,7 +133,7 @@ func TestDoTask_RetryOnTransientError(t *testing.T) {
 				return nil, &api.HTTPError{Code: http.StatusInternalServerError}
 			}
 
-			id := "UPID:test:1234"
+			id := testUPID
 
 			return &id, nil
 		},
@@ -197,7 +230,7 @@ func TestDoTask_WaitErrorIsUnrecoverable(t *testing.T) {
 	err := op.DoTask(t.Context(),
 		func() (*string, error) {
 			dispatched++
-			id := "UPID:test:1234"
+			id := testUPID
 
 			return &id, nil
 		},
@@ -353,4 +386,123 @@ func TestDoPoll_NonRetryableError(t *testing.T) {
 
 	require.Error(t, err)
 	assert.Equal(t, 1, called)
+}
+
+func TestDoTask_RetryOnTransientTaskError(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithBaseDelay(1*time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		WithRetryTaskIf(IsTransientTaskError),
+	)
+
+	dispatched := 0
+	waited := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			id := testUPID
+
+			return &id, nil
+		},
+		func(_ context.Context, _ string) error {
+			waited++
+			if waited == 1 {
+				return fmt.Errorf("clone failed: cfs-lock 'storage-ceph' error: got lock request timeout")
+			}
+
+			return nil
+		},
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, 2, dispatched)
+	assert.Equal(t, 2, waited)
+}
+
+func TestDoTask_WaitErrorStillUnrecoverableWithoutRetryTaskIf(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithBaseDelay(1*time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		// Note: no WithRetryTaskIf — existing behavior preserved
+	)
+
+	dispatched := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			id := testUPID
+
+			return &id, nil
+		},
+		func(_ context.Context, _ string) error {
+			return fmt.Errorf("clone failed: cfs-lock 'storage-ceph' error: got lock request timeout")
+		},
+	)
+
+	require.Error(t, err)
+	assert.Equal(t, 1, dispatched)
+}
+
+func TestDoTask_NonTransientTaskErrorNotRetried(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithBaseDelay(1*time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		WithRetryTaskIf(IsTransientTaskError),
+	)
+
+	dispatched := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			id := testUPID
+
+			return &id, nil
+		},
+		func(_ context.Context, _ string) error {
+			return fmt.Errorf("task failed: disk full")
+		},
+	)
+
+	require.Error(t, err)
+	assert.Equal(t, 1, dispatched)
+}
+
+func TestDoTask_RetryTaskIfWithAlreadyDoneCheck(t *testing.T) {
+	t.Parallel()
+
+	op := NewTaskOperation("test-op",
+		WithBaseDelay(1*time.Millisecond),
+		WithRetryIf(IsTransientAPIError),
+		WithRetryTaskIf(IsTransientTaskError),
+		WithAlreadyDoneCheck(ErrorContains("already exists")),
+	)
+
+	dispatched := 0
+
+	err := op.DoTask(t.Context(),
+		func() (*string, error) {
+			dispatched++
+			if dispatched == 1 {
+				id := testUPID
+				return &id, nil
+			}
+			// On retry, the clone partially succeeded — VM exists now
+			return nil, fmt.Errorf("VM 100 already exists")
+		},
+		func(_ context.Context, _ string) error {
+			return fmt.Errorf("clone failed: cfs-lock 'storage-ceph' error: got lock request timeout")
+		},
+	)
+
+	require.NoError(t, err)
+	assert.Equal(t, 2, dispatched)
 }

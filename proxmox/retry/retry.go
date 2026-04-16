@@ -15,10 +15,11 @@ import (
 
 // Operation configures retry behavior for a Proxmox API operation.
 type Operation struct {
-	name      string
-	attempts  uint
-	baseDelay time.Duration
-	retryIf   func(error) bool
+	name        string
+	attempts    uint
+	baseDelay   time.Duration
+	retryIf     func(error) bool
+	retryTaskIf func(error) bool
 	// Category-specific behavior, set by preset constructors.
 	logOnRetry     bool
 	lastErrorOnly  bool
@@ -40,9 +41,17 @@ func WithBaseDelay(d time.Duration) Option {
 	return func(o *Operation) { o.baseDelay = d }
 }
 
-// WithRetryIf sets the predicate that determines whether an error is retryable.
+// WithRetryIf sets the predicate that determines whether a dispatch-phase error is retryable.
 func WithRetryIf(fn func(error) bool) Option {
 	return func(o *Operation) { o.retryIf = fn }
+}
+
+// WithRetryTaskIf sets a predicate that determines whether a task (wait-phase)
+// error is retryable. When set, task errors matching this predicate cause
+// the entire operation (dispatch + wait) to be retried. When not set,
+// all task errors remain unrecoverable (preserving existing behavior).
+func WithRetryTaskIf(fn func(error) bool) Option {
+	return func(o *Operation) { o.retryTaskIf = fn }
 }
 
 // WithAlreadyDoneCheck sets a predicate that detects when a retry attempt finds
@@ -66,6 +75,18 @@ func IsTransientAPIError(err error) bool {
 
 	return strings.Contains(err.Error(), "got no worker upid") ||
 		strings.Contains(err.Error(), "got timeout")
+}
+
+// IsTransientTaskError returns true for Proxmox task errors that indicate
+// transient failures which can be resolved by retrying the entire operation.
+// This includes CFS (Cluster File System) lock contention errors that occur
+// during storage operations in clustered environments.
+func IsTransientTaskError(err error) bool {
+	if err == nil {
+		return false
+	}
+
+	return strings.Contains(err.Error(), "got lock request timeout")
 }
 
 // ErrorContains returns a predicate that checks if the error message contains substr.
@@ -102,8 +123,10 @@ func NewTaskOperation(name string, opts ...Option) *Operation {
 
 // DoTask executes an async task operation with retry. The dispatchFn is retried
 // according to the operation's retry configuration. Errors from waitFn are
-// wrapped in retry.Unrecoverable to prevent re-dispatch after a wait failure.
-// The isAlreadyDone check (if configured) is only applied on retry attempts.
+// wrapped in retry.Unrecoverable by default, unless a retryTaskIf predicate
+// is configured and matches the error, in which case the entire operation
+// (dispatch + wait) is retried. The isAlreadyDone check (if configured) is
+// only applied on retry attempts.
 func (o *Operation) DoTask(
 	ctx context.Context,
 	dispatchFn func() (*string, error),
@@ -122,8 +145,11 @@ func (o *Operation) DoTask(
 		retryOpts = append(retryOpts, retrylib.DelayType(retrylib.BackOffDelay))
 	}
 
-	if o.retryIf != nil {
-		retryOpts = append(retryOpts, retrylib.RetryIf(o.retryIf))
+	if o.retryIf != nil || o.retryTaskIf != nil {
+		retryOpts = append(retryOpts, retrylib.RetryIf(func(err error) bool {
+			return (o.retryIf != nil && o.retryIf(err)) ||
+				(o.retryTaskIf != nil && o.retryTaskIf(err))
+		}))
 	}
 
 	retryOpts = append(retryOpts, retrylib.OnRetry(func(n uint, err error) {
@@ -155,6 +181,10 @@ func (o *Operation) DoTask(
 		}
 
 		if err := waitFn(ctx, *taskID); err != nil {
+			if o.retryTaskIf != nil && o.retryTaskIf(err) {
+				return err
+			}
+
 			return retrylib.Unrecoverable(err)
 		}
 
